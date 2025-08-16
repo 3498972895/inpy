@@ -48,8 +48,8 @@ class User(Motorist):
     def send_request(self) -> MotoristSubmissionWithMotoristId:
         request: TaskRequest = {
             "task": self.task,
-            "transmissionRate": self.cv["transmissionRate"],
-            "updateCallback": self.update_callback,
+            "transmission_rate": self.cv["transmission_rate"],
+            "update_callback": self.create_update_callback,
         }
 
         return (self.motorist_id, request)
@@ -72,9 +72,9 @@ class Assistor(Motorist):
     def submit(self) -> MotoristSubmissionWithMotoristId:
 
         application_detail: ApplicantDetail = {
-            "transmissionRate": self.cv["transmissionRate"],
-            "computationResource": self.cv["computationResource"],
-            "updateCallback": self.update_callback,
+            "transmission_rate": self.cv["transmission_rate"],
+            "computation_resource": self.cv["computation_resource"],
+            "update_callback": self.create_update_callback,
         }
 
         return (self.motorist_id, application_detail)

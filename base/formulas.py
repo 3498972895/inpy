@@ -42,3 +42,34 @@ def compute_sinr(
 
 def compute_transmission_rate(bandwidth: float, sinr: float) -> float:
     return bandwidth * math.log2(1 + sinr)
+
+
+def compute_task_execution_duration(
+    data_size: int, complexity: int, computation_resource: int
+) -> float:
+    return (data_size * complexity) / computation_resource
+
+
+def compute_task_execution_energy_consumption(
+    power_consumption_factor: int,
+    computation_resource: int,
+    data_size: int,
+    complexity: int,
+) -> float:
+    return power_consumption_factor * (computation_resource**2) * data_size * complexity
+
+
+def compute_energy_cost(
+    electricity_unit_price: float, energy_consumption: float
+) -> float:
+    return electricity_unit_price * energy_consumption
+
+
+def compute_task_transmission_duration(data_size: int, transmission_rate: int) -> float:
+    return data_size / transmission_rate
+
+
+def compute_task_transmission_energy_consumption(
+    allocated_transmission_power: int, transmission_duration: float
+) -> float:
+    return allocated_transmission_power * transmission_duration

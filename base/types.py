@@ -2,19 +2,19 @@ from typing import TypedDict, Callable, Literal, Protocol, TypeAlias
 
 
 class Task(TypedDict):
-    dataSize: float
+    data_size: float
     complexity: float
-    delayTolerance: float
+    delay_tolerance: float
     value: float
-    decayFactor: float
+    decay_factor: float
 
 
 class CommunicationVehicle(TypedDict):
-    transmissionRate: float
+    transmission_rate: float
 
 
 class ComputationVehicle(CommunicationVehicle):
-    computationResource: float
+    computation_resource: float
 
 
 ExecutionLocation: TypeAlias = Literal["NOWHERE", "SERVER", "ASSISTOR"]
@@ -33,8 +33,8 @@ class UpdateCallback(Protocol):
 
 
 class MotoristBaseSubmission(TypedDict):
-    transmissionRate: float
-    updateCallback: Callable[[MotoristFeedback], None]
+    transmission_rate: float
+    update_callback: Callable[[MotoristFeedback], None]
 
 
 class TaskRequest(MotoristBaseSubmission):
@@ -42,7 +42,7 @@ class TaskRequest(MotoristBaseSubmission):
 
 
 class ApplicantDetail(MotoristBaseSubmission):
-    computationResource: float
+    computation_resource: float
 
 
 MotoristSubmission = TaskRequest | ApplicantDetail
