@@ -43,3 +43,4 @@ def random_between(is_fixed: bool, min_val: float, max_val: float) -> float:
 
     rand_func = seeded_random if is_fixed else random.random
     return min_val + rand_func() * (max_val - min_val)
+

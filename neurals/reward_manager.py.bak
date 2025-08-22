@@ -1,0 +1,395 @@
+"""
+Reward Manager for VEC Environment with Constraint-First Logic
+Fixed version with proper variable usage and correct constraint logic
+"""
+
+import numpy as np
+from .curriculum_manager import ConfigObserver
+from .parameters import (
+    SERVER_COMPUTATION_RESOURCE,
+    TASK_COMPLEXITY,
+    SERVER_TRANSMITION_POWER,
+    ELECTRICITY_UNIT_PRICE,
+    POWER_CONSUMPTION_FACTOR,
+)
+from .formulas import (
+    calculate_transmission_time,
+    calculate_execution_time,
+    calculate_transmission_energy,
+    calculate_execution_energy,
+    calculate_energy_cost,
+)
+
+
+class RewardManager(ConfigObserver):
+    """
+    Reward manager with constraint-first logic and curriculum-based retention
+    """
+
+    def __init__(self):
+        """Initialize reward manager with None stage config"""
+        self.stage_config = None
+
+    def on_config_changed(self, config: dict[str, any], role: str) -> None:
+        """
+        Receive retention configuration from curriculum manager
+
+        Args:
+            config: Stage configuration containing retention rates
+            role: Role identifier (not used in this implementation)
+        """
+        self.stage_config = {
+            "location_reward_retention": config.get("location_reward_retention", 0.0),
+            "time_reward_retention": config.get("time_reward_retention", 0.0),
+        }
+
+    def calculate_rewards(
+        self, decisions: dict[str, np.ndarray], episode_data: dict[str, any]
+    ) -> dict[str, float]:
+        """
+        Calculate task rewards with constraint-first logic
+
+        Logic: For each task:
+        1. Check if it violates hard constraints (resource) -> return 0 if yes
+        2. Calculate base social welfare Wi
+        3. Check soft constraint violations and apply retention rates
+
+        Args:
+            decisions: Parsed decision variables (x, y, z, f)
+            episode_data: Current episode data
+
+        Returns:
+            Dictionary containing task rewards and statistics
+        """
+        if self.stage_config is None:
+            raise RuntimeError(
+                "Stage config not initialized. Call on_config_changed first."
+            )
+
+        rewards = {
+            "task_rewards": [],
+            "total_social_welfare": 0.0,
+            "executed_tasks": 0,
+            "resource_violated_tasks": 0,
+            "location_violated_tasks": 0,
+            "time_violated_tasks": 0,
+        }
+
+        x = decisions["x"]
+        num_tasks = len(x)
+
+        # Pre-compute location violations at assistor level
+        location_violating_assistors = self._find_location_violating_assistors(
+            decisions, episode_data
+        )
+
+        for i in range(num_tasks):
+            task_reward = 0.0
+
+            if x[i] == 1:  # Task is executed
+                # Step 1: Check hard constraints (resource) first
+                if self._violates_resource_constraints(i, decisions, episode_data):
+                    task_reward = 0.0  # Hard constraint violation = no reward
+                    rewards["resource_violated_tasks"] += 1
+                else:
+                    # Step 2: Calculate base social welfare
+                    base_welfare = self._calculate_task_welfare(
+                        i, decisions, episode_data
+                    )
+
+                    if base_welfare <= 0:
+                        task_reward = (
+                            0.0  # Negative welfare tasks are not worth executing
+                        )
+                    else:
+                        # Step 3: Apply soft constraint retention
+                        task_reward = self._apply_soft_constraint_retention(
+                            i,
+                            base_welfare,
+                            decisions,
+                            episode_data,
+                            rewards,
+                            location_violating_assistors,
+                        )
+                        rewards["executed_tasks"] += 1
+
+            rewards["task_rewards"].append(task_reward)
+            rewards["total_social_welfare"] += task_reward
+
+        return rewards
+
+    def _find_location_violating_assistors(
+        self, decisions: dict[str, np.ndarray], episode_data: dict[str, any]
+    ) -> set:
+        """Find assistors that violate location constraints (handle multiple tasks)"""
+        z = decisions["z"]
+        num_assistors = episode_data["constants"]["num_assistors"]
+        violating_assistors = set()
+
+        for j in range(num_assistors):
+            tasks_on_assistor = int(np.sum(z[:, j]))
+            if tasks_on_assistor > 1:
+                violating_assistors.add(j)
+
+        return violating_assistors
+
+    def _violates_resource_constraints(
+        self,
+        task_id: int,
+        decisions: dict[str, np.ndarray],
+        episode_data: dict[str, any],
+    ) -> bool:
+        """Check if task violates hard resource constraints"""
+        y, z, f = decisions["y"], decisions["z"], decisions["f"]
+
+        if y[task_id] == 1:
+            # Server execution: check server capacity
+            server_usage = np.sum(f * y)
+            return server_usage > SERVER_COMPUTATION_RESOURCE
+        else:
+            # Assistor execution: check assistor capacity
+            assistor_indices = np.where(z[task_id, :] == 1)[0]
+            if len(assistor_indices) == 0:
+                return True  # Invalid assignment - treat as violation
+
+            assistor_idx = int(assistor_indices[0])
+            assistor_resources = episode_data["essential_raw"]["assistor_resources"]
+            assistor_usage = np.sum(f * z[:, assistor_idx])
+            return assistor_usage > assistor_resources[assistor_idx]
+
+    def _calculate_task_welfare(
+        self,
+        task_id: int,
+        decisions: dict[str, np.ndarray],
+        episode_data: dict[str, any],
+    ) -> float:
+        """
+        Calculate social welfare Wi for a single task
+        Formula: Wi = Vi * I(ti <= t_max_i) - transmission_costs - execution_costs - μi * ti
+        """
+        raw_data = episode_data["essential_raw"]
+
+        # Task parameters
+        task_value = raw_data["task_values"][task_id]
+        delay_tolerance = raw_data["task_delay_tolerances"][task_id]
+        decay_factor = raw_data["task_decay_factors"][task_id]
+
+        # Calculate total execution time
+        total_time = self._calculate_total_execution_time(
+            task_id, decisions, episode_data
+        )
+
+        # Deadline indicator function
+        deadline_met = 1.0 if total_time <= delay_tolerance else 0.0
+
+        # Calculate energy costs based on execution location
+        transmission_cost, execution_cost = self._calculate_task_energy_costs(
+            task_id, decisions, episode_data
+        )
+
+        # Social welfare formula
+        welfare = (
+            task_value * deadline_met
+            - transmission_cost
+            - execution_cost
+            - decay_factor * total_time
+        )
+
+        return welfare
+
+    def _calculate_total_execution_time(
+        self,
+        task_id: int,
+        decisions: dict[str, np.ndarray],
+        episode_data: dict[str, any],
+    ) -> float:
+        """
+        Calculate total time including transmission and execution
+        Server: User → Server (1 hop)
+        Assistor: User → Server → Assistor (2 hops)
+        """
+        y, z = decisions["y"], decisions["z"]
+        raw_data = episode_data["essential_raw"]
+
+        data_size = raw_data["task_data_sizes"][task_id]
+
+        if y[task_id] == 1:
+            # Server execution: single transmission hop
+            transmission_time = calculate_transmission_time(
+                data_size, raw_data["user_transmission_rates"][task_id]
+            )
+            execution_time = calculate_execution_time(
+                data_size, TASK_COMPLEXITY, decisions["f"][task_id]
+            )
+            return transmission_time + execution_time
+        else:
+            # Assistor execution: two transmission hops
+            assistor_indices = np.where(z[task_id, :] == 1)[0]
+            if len(assistor_indices) == 0:
+                return float("inf")  # Invalid assignment
+
+            assistor_idx = int(assistor_indices[0])
+
+            # First hop: User → Server
+            transmission_time1 = calculate_transmission_time(
+                data_size, raw_data["user_transmission_rates"][task_id]
+            )
+
+            # Second hop: Server → Assistor
+            transmission_time2 = calculate_transmission_time(
+                data_size, raw_data["assistor_transmission_rates"][assistor_idx]
+            )
+
+            # Execution on assistor
+            execution_time = calculate_execution_time(
+                data_size, TASK_COMPLEXITY, decisions["f"][task_id]
+            )
+
+            return transmission_time1 + transmission_time2 + execution_time
+
+    def _calculate_task_energy_costs(
+        self,
+        task_id: int,
+        decisions: dict[str, np.ndarray],
+        episode_data: dict[str, any],
+    ) -> tuple[float, float]:
+        """
+        Calculate energy costs with different patterns for server vs assistor execution
+        """
+        y, z, f = decisions["y"], decisions["z"], decisions["f"]
+        raw_data = episode_data["essential_raw"]
+
+        data_size = raw_data["task_data_sizes"][task_id]
+        num_tasks = len(decisions["x"])
+
+        if y[task_id] == 1:
+            # Server execution: single transmission + server execution
+            transmission_power = SERVER_TRANSMITION_POWER / num_tasks
+            transmission_time = calculate_transmission_time(
+                data_size, raw_data["user_transmission_rates"][task_id]
+            )
+
+            # Transmission energy cost
+            transmission_energy = calculate_transmission_energy(
+                transmission_power, transmission_time
+            )
+            transmission_cost = calculate_energy_cost(
+                ELECTRICITY_UNIT_PRICE, transmission_energy
+            )
+
+            # Server execution energy cost
+            execution_energy = calculate_execution_energy(
+                POWER_CONSUMPTION_FACTOR, f[task_id], data_size, TASK_COMPLEXITY
+            )
+            execution_cost = calculate_energy_cost(
+                ELECTRICITY_UNIT_PRICE, execution_energy
+            )
+
+        else:
+            # Assistor execution: two transmissions + assistor execution
+            assistor_indices = np.where(z[task_id, :] == 1)[0]
+            if len(assistor_indices) == 0:
+                return float("inf"), float("inf")  # Invalid assignment
+
+            assistor_idx = int(assistor_indices[0])
+            num_assistors = episode_data["constants"]["num_assistors"]
+
+            # First hop transmission cost: User → Server
+            transmission_power1 = SERVER_TRANSMITION_POWER / num_tasks
+            transmission_time1 = calculate_transmission_time(
+                data_size, raw_data["user_transmission_rates"][task_id]
+            )
+            transmission_energy1 = calculate_transmission_energy(
+                transmission_power1, transmission_time1
+            )
+            transmission_cost1 = calculate_energy_cost(
+                ELECTRICITY_UNIT_PRICE, transmission_energy1
+            )
+
+            # Second hop transmission cost: Server → Assistor
+            transmission_power2 = SERVER_TRANSMITION_POWER / num_assistors
+            transmission_time2 = calculate_transmission_time(
+                data_size, raw_data["assistor_transmission_rates"][assistor_idx]
+            )
+            transmission_energy2 = calculate_transmission_energy(
+                transmission_power2, transmission_time2
+            )
+            transmission_cost2 = calculate_energy_cost(
+                ELECTRICITY_UNIT_PRICE, transmission_energy2
+            )
+
+            transmission_cost = transmission_cost1 + transmission_cost2
+
+            # Assistor execution energy cost
+            execution_energy = calculate_execution_energy(
+                POWER_CONSUMPTION_FACTOR, f[task_id], data_size, TASK_COMPLEXITY
+            )
+            execution_cost = calculate_energy_cost(
+                ELECTRICITY_UNIT_PRICE, execution_energy
+            )
+
+        return transmission_cost, execution_cost
+
+    def _apply_soft_constraint_retention(
+        self,
+        task_id: int,
+        base_welfare: float,
+        decisions: dict[str, np.ndarray],
+        episode_data: dict[str, any],
+        rewards: dict[str, any],
+        location_violating_assistors: set,
+    ) -> float:
+        """Apply retention rates for soft constraint violations"""
+        final_welfare = base_welfare
+
+        # Check location constraint violation
+        if self._task_has_location_violation(
+            task_id, decisions, location_violating_assistors
+        ):
+            final_welfare *= self.stage_config["location_reward_retention"]
+            rewards["location_violated_tasks"] += 1
+
+        # Check time constraint violation
+        if self._violates_time_constraint(task_id, decisions, episode_data):
+            final_welfare *= self.stage_config["time_reward_retention"]
+            rewards["time_violated_tasks"] += 1
+
+        return final_welfare
+
+    def _task_has_location_violation(
+        self,
+        task_id: int,
+        decisions: dict[str, np.ndarray],
+        location_violating_assistors: set,
+    ) -> bool:
+        """Check if task is assigned to an assistor that violates location constraints"""
+        y, z = decisions["y"], decisions["z"]
+
+        # Only relevant for assistor execution
+        if y[task_id] == 0:
+            assistor_indices = np.where(z[task_id, :] == 1)[0]
+            if len(assistor_indices) > 0:
+                assistor_idx = int(assistor_indices[0])
+                return assistor_idx in location_violating_assistors
+
+        return False
+
+    def _violates_time_constraint(
+        self,
+        task_id: int,
+        decisions: dict[str, np.ndarray],
+        episode_data: dict[str, any],
+    ) -> bool:
+        """Check if task violates time constraint"""
+        raw_data = episode_data["essential_raw"]
+        delay_tolerance = raw_data["task_delay_tolerances"][task_id]
+        total_time = self._calculate_total_execution_time(
+            task_id, decisions, episode_data
+        )
+        return total_time > delay_tolerance
+
+    def get_stage_info(self) -> dict[str, any]:
+        """Get current stage configuration info"""
+        return {
+            "stage_config": self.stage_config,
+        }
